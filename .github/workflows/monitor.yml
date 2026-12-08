@@ -1,0 +1,167 @@
+name: Gachasaki Monitor
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '3-58/5 * * * *'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: gachasaki-monitor
+  cancel-in-progress: false
+
+jobs:
+  monitor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+
+      - name: Check new products
+        env:
+          BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          python3 - <<'PY'
+          import os, json
+          import urllib.request
+          import urllib.error
+          import urllib.robotparser
+          from urllib.parse import urljoin, urlsplit, parse_qs
+          from html.parser import HTMLParser
+          from pathlib import Path
+
+          sources = [
+              ("Bandai", "https://www.gashapon.jp/schedule/"),
+              ("Takara Tomy Arts", "https://www.takaratomy-arts.co.jp/items/gacha/calendar/")
+          ]
+
+          agent = "GachasakiMonitor"
+          path = Path("monitor-state.json")
+          state = json.loads(path.read_text()) if path.exists() else {}
+
+          def fetch(url):
+              req = urllib.request.Request(
+                  url, headers={"User-Agent": agent}
+              )
+              with urllib.request.urlopen(req, timeout=15) as r:
+                  return r.read().decode(
+                      r.headers.get_content_charset() or "utf-8",
+                      errors="replace"
+                  )
+
+          def allowed(url):
+              p = urlsplit(url)
+              robot = urllib.robotparser.RobotFileParser()
+              try:
+                  text = fetch(f"{p.scheme}://{p.netloc}/robots.txt")
+              except urllib.error.HTTPError as e:
+                  return e.code in (404, 410)
+              robot.parse(text.splitlines())
+              delay = robot.crawl_delay(agent)
+              return robot.can_fetch(agent, url) and (
+                  delay is None or delay <= 300
+              )
+
+          def send(text):
+              try:
+                  token = os.environ["BOT_TOKEN"]
+                  req = urllib.request.Request(
+                      f"https://api.telegram.org/bot{token}/sendMessage",
+                      data=json.dumps({
+                          "chat_id": os.environ["CHAT_ID"],
+                          "text": text
+                      }).encode(),
+                      headers={"Content-Type": "application/json"}
+                  )
+                  with urllib.request.urlopen(req, timeout=20) as r:
+                      if not json.load(r)["ok"]:
+                          raise ValueError()
+              except Exception:
+                  raise SystemExit("Telegram notification failed")
+
+          class Links(HTMLParser):
+              def __init__(self):
+                  super().__init__()
+                  self.hrefs = []
+
+              def handle_starttag(self, tag, attrs):
+                  if tag == "a":
+                      href = dict(attrs).get("href")
+                      if href:
+                          self.hrefs.append(href)
+
+          success = 0
+          for name, url in sources:
+              try:
+                  if not allowed(url):
+                      print(name, "Skipped: robots policy")
+                      continue
+                  parser = Links()
+                  parser.feed(fetch(url))
+                  current = set()
+
+                  for href in parser.hrefs:
+                      p = urlsplit(urljoin(url, href))
+                      host = p.hostname or ""
+                      q = parse_qs(p.query)
+
+                      if name == "Bandai":
+                          if host not in ("gashapon.jp", "www.gashapon.jp"):
+                              continue
+                          if p.path == "/products/detail.php" and q.get("jan_code"):
+                              code = q["jan_code"][0]
+                              if code.isdigit():
+                                  current.add("https://www.gashapon.jp/products/detail.php?jan_code=" + code)
+
+                      else:
+                          if host not in ("takaratomy-arts.co.jp", "www.takaratomy-arts.co.jp"):
+                              continue
+                          if p.path == "/items/item.html" and q.get("n"):
+                              code = q["n"][0]
+                              if code.isalnum():
+                                  current.add("https://www.takaratomy-arts.co.jp/items/item.html?n=" + code)
+
+                  if not current:
+                      print(name, "No product links extracted")
+                      continue
+
+              except Exception:
+                  print(name, "Fetch failed")
+                  continue
+
+              if name not in state:
+                  send(f"ガチャさき速報：{name}\n監視初期登録完了\n商品リンク {len(current)} 件")
+                  state[name] = sorted(current)
+              else:
+                  seen = set(state[name])
+                  new = sorted(current - seen)
+
+                  for link in new:
+                      send(f"🔔 ガチャさき速報\n{name}\n新規掲載候補を検知！\n{link}\n※発売日・価格は公式ページで確認してください。")
+                      seen.add(link)
+
+                  state[name] = sorted(seen)
+
+              path.write_text(json.dumps(state, ensure_ascii=False, indent=2))
+              success += 1
+              print(name, "Check complete")
+
+          if not success:
+              raise SystemExit("All sources unavailable")
+          PY
+
+      - name: Save monitoring state
+        if: always()
+        run: |
+          if [ -f monitor-state.json ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add monitor-state.json
+            if ! git diff --cached --quiet; then
+              git commit -m "Update monitoring state"
+              git push
+            fi
+          fi
